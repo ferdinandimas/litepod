@@ -159,32 +159,53 @@ async fn compose_command(
     action: &[&str],
     project: &str,
 ) -> Result<(), String> {
+    run_compose(state, application_id, source, repo, action, project, true).await
+}
+
+/// The Compose files of one command: the repository's own, then Litepod's
+/// generated overrides when asked for (the optional ones only once written).
+fn compose_files(repo: &Path, path: &str, with_overrides: bool) -> Vec<std::path::PathBuf> {
+    let mut files = vec![std::path::PathBuf::from(path)];
+    if with_overrides {
+        files.push(repo.join("litepod.compose.override.yml"));
+        for optional in [
+            "litepod.managed-volumes.override.yml",
+            "litepod.networks.override.yml",
+        ] {
+            let file = repo.join(optional);
+            if file.exists() {
+                files.push(file);
+            }
+        }
+    }
+    files
+}
+
+/// `with_overrides` adds Litepod's generated override files. A plain `build`
+/// runs without them: they only add networking and mounts, and they may not
+/// have been written for this deploy yet.
+async fn run_compose(
+    state: &SharedState,
+    application_id: &str,
+    source: &SourceConfigDto,
+    repo: &Path,
+    action: &[&str],
+    project: &str,
+    with_overrides: bool,
+) -> Result<(), String> {
     let path = source
         .compose_file_path
         .as_deref()
         .ok_or_else(|| "Compose file path is missing".to_string())?;
-    let override_path = repo.join("litepod.compose.override.yml");
-    let managed_override_path = repo.join("litepod.managed-volumes.override.yml");
-    let networks_override_path = repo.join("litepod.networks.override.yml");
     let environment = decrypted_environment(state, application_id, "runtime")
         .await
         .map_err(|error| error.to_string())?;
     let mut command = Command::new("podman");
     #[cfg(target_os = "linux")]
     command.arg("--url").arg(&state.podman_socket);
-    command
-        .arg("compose")
-        .arg("--project-name")
-        .arg(project)
-        .arg("--file")
-        .arg(path)
-        .arg("--file")
-        .arg(&override_path);
-    if managed_override_path.exists() {
-        command.arg("--file").arg(&managed_override_path);
-    }
-    if networks_override_path.exists() {
-        command.arg("--file").arg(&networks_override_path);
+    command.arg("compose").arg("--project-name").arg(project);
+    for file in compose_files(repo, path, with_overrides) {
+        command.arg("--file").arg(file);
     }
     command.args(action).current_dir(repo).envs(environment);
     // Cancelling a queued deployment drops this future; without `kill_on_drop`
@@ -228,6 +249,20 @@ fn local_override_yaml(
     document["services"][service]["ports"] =
         serde_yaml::Value::Sequence(vec![format!("127.0.0.1::{port}/tcp").into()]);
     serde_yaml::to_string(&document).map_err(|error| error.to_string())
+}
+
+/// Stops a project's containers with a grace period before they are removed, so
+/// a database on a volume can shut down cleanly. A failure is left to the
+/// forced removal that follows.
+async fn stop_project(runtime: &crate::servers::runtime::ServerRuntime, project: &str) {
+    let Ok(containers) = project_containers(runtime, project).await else {
+        return;
+    };
+    let mut args = vec![OsString::from("stop"), "--time".into(), "30".into()];
+    args.extend(containers.into_iter().map(OsString::from));
+    if let Err(error) = runtime.podman(&args).await {
+        tracing::warn!(project, %error, "Compose project could not be stopped before recreation");
+    }
 }
 
 async fn project_containers(
@@ -516,14 +551,61 @@ pub async fn run(
     let runtime = crate::servers::runtime::ServerRuntime::for_application(state, application_id)
         .await
         .map_err(|error| error.to_string())?;
-    let rollout =
+    let mut rollout =
         crate::deployment::rollout::Rollout::prepare(state, application_id, &runtime, true).await?;
-    if rollout.previous_exists {
-        crate::deployment::rollout::validate_stateless_compose(&content)?;
-    }
     let mounts = managed_volumes::runtime_mounts(state, application_id)
         .await
         .map_err(|error| error.to_string())?;
+    if rollout.previous_exists
+        && (crate::deployment::rollout::requires_in_place_recreate(&content)?
+            || rollout
+                .check_replaceable(&runtime, !mounts.is_empty(), false)
+                .await
+                .is_err())
+    {
+        // Two releases cannot share a volume or a fixed name, so the current one
+        // is replaced in place, as saved Compose applications already are. The
+        // recreated release keeps the previous project name, and with it the
+        // project's named volumes.
+        if !runtime.is_remote() {
+            // Building first keeps the application up during the build; the
+            // `up --build` below then reuses the cached image.
+            super::super::history::note(
+                state,
+                "info",
+                "Persistent storage detected; building the new release before recreating the current one",
+            )
+            .await;
+            run_compose(
+                state,
+                application_id,
+                source,
+                repo,
+                &["build"],
+                &rollout.previous_project,
+                false,
+            )
+            .await?;
+        }
+        super::super::history::note(
+            state,
+            "info",
+            "Recreating the current Compose runtime while preserving volumes",
+        )
+        .await;
+        stop_project(&runtime, &rollout.previous_project).await;
+        crate::deployment::compose_standalone::teardown_project(
+            &runtime,
+            &rollout.previous_project,
+        )
+        .await;
+        rollout =
+            crate::deployment::rollout::Rollout::prepare(state, application_id, &runtime, true)
+                .await?;
+        if rollout.previous_exists {
+            return Err("Compose runtime could not be stopped before recreation".into());
+        }
+    }
     rollout
         .check_replaceable(&runtime, !mounts.is_empty(), false)
         .await?;
@@ -761,6 +843,34 @@ pub async fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_files_add_litepod_overrides_only_when_asked_and_written() {
+        let repo =
+            std::env::temp_dir().join(format!("litepod-compose-files-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let base = std::path::PathBuf::from("compose.yaml");
+        let override_file = repo.join("litepod.compose.override.yml");
+        let networks = repo.join("litepod.networks.override.yml");
+
+        // A pre-build runs on the repository's own file alone.
+        assert_eq!(
+            compose_files(&repo, "compose.yaml", false),
+            vec![base.clone()]
+        );
+        // The main override is always passed; optional ones only once written.
+        assert_eq!(
+            compose_files(&repo, "compose.yaml", true),
+            vec![base.clone(), override_file.clone()]
+        );
+        std::fs::write(&networks, "services: {}\n").unwrap();
+        assert_eq!(
+            compose_files(&repo, "compose.yaml", true),
+            vec![base.clone(), override_file, networks]
+        );
+        assert_eq!(compose_files(&repo, "compose.yaml", false), vec![base]);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
     #[test]
     fn replacement_overrides_use_isolated_names_and_ephemeral_loopback_ports() {
         let remote = remote_override_yaml("web", "app-release-123456abcdef-public", 0, 3000);
